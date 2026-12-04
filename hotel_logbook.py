@@ -1,6 +1,3 @@
-# Hotel Logbook — app.py
-
-```python
 from base64 import urlsafe_b64decode
 from datetime import datetime
 from hashlib import sha256
@@ -495,4 +492,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-```
