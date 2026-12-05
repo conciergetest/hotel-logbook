@@ -1,6 +1,6 @@
 # Hotel Logbook — New Log más compacto
 
-Solo cambió **New Log**: fecha y hora automáticas, menos campos y el último operador se conserva en la pestaña después de guardar. Para aplicar el cambio, descarga el archivo **`hotel_logbook.py`** adjunto y reemplázalo en GitHub. No copies las marcas del bloque de código. No hay que cambiar Supabase ni Streamlit Secrets.
+# Solo cambió **New Log**: fecha y hora automáticas, menos campos y el último operador se conserva en la pestaña después de guardar. Para aplicar el cambio, descarga el archivo **`hotel_logbook.py`** adjunto y reemplázalo en GitHub. No copies las marcas del bloque de código. No hay que cambiar Supabase ni Streamlit Secrets.
 
 ```python
 import hashlib
