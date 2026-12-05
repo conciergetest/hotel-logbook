@@ -1,3 +1,8 @@
+# Hotel Logbook — New Log más compacto
+
+Solo cambió **New Log**: fecha y hora automáticas, menos campos y el último operador se conserva en la pestaña después de guardar. Para aplicar el cambio, descarga el archivo **`hotel_logbook.py`** adjunto y reemplázalo en GitHub. No copies las marcas del bloque de código. No hay que cambiar Supabase ni Streamlit Secrets.
+
+```python
 import hashlib
 import hmac
 import json
@@ -225,8 +230,7 @@ def lock_admin():
 
 def new_request(catalog):
     if st.session_state.pop("just_saved", False):
-        st.balloons()
-        st.success("✅ Request saved! Form is clear and ready for a new entry.")
+        st.success("✅ Request saved. Ready for the next entry.")
     if catalog is None:
         st.error("Could not load operators and request types. Please try again or contact your supervisor.")
         if st.button("Retry catalogs"):
@@ -237,22 +241,24 @@ def new_request(catalog):
         st.info("Contact your supervisor to set up operators and request types.")
         return
 
-    now = get_local_now()
-    st.caption("⏰ The system records the date and time automatically when you save.")
+    operators = catalog["operators"]
+    remembered_operator = st.session_state.get("new_log_last_operator")
+    operator_index = operators.index(remembered_operator) if remembered_operator in operators else None
+    if operator_index is None:
+        st.session_state.pop("new_log_last_operator", None)
+
     st.markdown("""<h3 style="margin:0.2rem 0 0.6rem 0;font-size:1.05rem;font-weight:700;color:#e8ecf1;">Request Details</h3>""",
                 unsafe_allow_html=True)
     version = st.session_state.get("form_version", 0)
     with st.form(f"request_{version}", border=False):
         c1, c2 = st.columns(2)
-        c1.date_input("Date", value=now.date(), disabled=True)
-        c2.time_input("Time", value=now.time(), disabled=True)
-        c3, c4 = st.columns(2)
-        room = c3.text_input("Room #", placeholder="e.g. 538", max_chars=40)
-        operator = c4.selectbox("Operator", catalog["operators"], index=None, placeholder="Choose your name")
+        room = c1.text_input("Room #", placeholder="e.g. 538", max_chars=40)
+        operator = c2.selectbox("Operator", operators, index=operator_index, placeholder="Choose your name")
         req_type = st.selectbox("Request Type", catalog["request_types"], index=None, placeholder="Choose a request type")
         notes = st.text_area("Notes (optional)", placeholder="Additional details...", height=100, max_chars=1000)
         st.caption("Do not include guest names, payment details or other sensitive information.")
         submitted = st.form_submit_button("Save Request", type="primary", use_container_width=True)
+    st.caption("Date and time are recorded automatically when you save.")
     if not submitted:
         return
     if not room.strip() or operator not in catalog["operators"] or req_type not in catalog["request_types"]:
@@ -266,6 +272,7 @@ def new_request(catalog):
         log_error("Request save", exc)
         st.error("Could not confirm the save. Check with your supervisor before sending it again.")
     else:
+        st.session_state.new_log_last_operator = operator
         st.session_state.form_version = version + 1
         st.session_state.just_saved = True
         st.rerun()
@@ -719,4 +726,6 @@ with main_col:
         <div class="brand-dept">Concierge Department</div>
     </div>
     """, unsafe_allow_html=True)
+```
+
 
