@@ -1,52 +1,74 @@
-import streamlit as st
-import pandas as pd
-from datetime import datetime
-from zoneinfo import ZoneInfo
-import streamlit.components.v1 as components
-from supabase import create_client, Client
+import hashlib
+import hmac
+import json
+import logging
 import os
+from base64 import b64encode, urlsafe_b64decode
+from collections import deque
+from datetime import datetime
+from pathlib import Path
+from threading import Lock
+from time import monotonic
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-# ============================================================
-# CONFIGURACIÓN
-# ============================================================
-st.set_page_config(
-    page_title="Hotel Logbook",
-    page_icon="📞",
-    layout="wide"
-)
+import pandas as pd
+import streamlit as st
+import streamlit.components.v1 as components
+from supabase import ClientOptions, create_client
 
-# ============================================================
-# ZONA HORARIA
-# ============================================================
-def get_timezone():
+APP_DIR = Path(__file__).resolve().parent
+DEFAULT_ZONE = "America/Costa_Rica"
+CSV_COLUMNS = ("id", "date", "time", "room", "operator", "request_type", "notes", "status", "created_at")
+REQUEST_COLUMNS = ",".join(CSV_COLUMNS)
+STATUS_OPTIONS = ("Open", "In Progress", "Completed", "Cancelled")
+ADMIN_SESSION_SECONDS = 30 * 60
+PAGE_SIZE = 500
+LOG = logging.getLogger("hotel_logbook")
+
+st.set_page_config(page_title="Hotel Logbook", page_icon="📞", layout="wide")
+
+def setting(name, default=""):
     try:
-        return st.secrets.get("TIMEZONE", "America/Costa_Rica")
-    except Exception:
-        return "America/Costa_Rica"
+        value = st.secrets.get(name, os.environ.get(name, default))
+        return value if isinstance(value, str) else default
+    except FileNotFoundError:
+        return os.environ.get(name, default)
 
-TIMEZONE = get_timezone()
+
+def public_key(key):
+    return key.startswith("sb_publishable_") or jwt_role(key) == "anon"
+
+
+def admin_key(key):
+    return key.startswith("sb_secret_") or jwt_role(key) == "service_role"
+
+
+def jwt_role(key):
+    # Key type sanity check only; Supabase validates the key on every request.
+    try:
+        _, payload, _ = key.split(".")
+        claims = json.loads(urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        return claims.get("role") if isinstance(claims, dict) else None
+    except (ValueError, TypeError):
+        return None
+
+
+def validated_zone():
+    value = setting("TIMEZONE", DEFAULT_ZONE)
+    try:
+        ZoneInfo(value)
+        return value
+    except (ValueError, ZoneInfoNotFoundError):
+        return DEFAULT_ZONE
+
+
+TIMEZONE = validated_zone()
+
 
 def get_local_now():
     return datetime.now(ZoneInfo(TIMEZONE))
 
-# ============================================================
-# FECHA EN ESPAÑOL (disponible por si la necesitas en otro lugar)
-# ============================================================
-MESES_ES = [
-    "Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio",
-    "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"
-]
 
-def fecha_español(dt):
-    return f"{MESES_ES[dt.month - 1]} {dt.day}, {dt.year}"
-
-# ============================================================
-# RELOJ EN VIVO (estilo imagen 1)
-# Hora grande con segundos arriba y fecha completa abajo,
-# alineado a la derecha, color cian con brillo.
-# Se actualiza cada segundo en el navegador SIN recargar la app
-# y siempre respeta la zona horaria configurada (TIMEZONE).
-# ============================================================
 def live_clock(timezone: str):
     html = """
     <div style="text-align:right; font-family:'Segoe UI', Arial, sans-serif; margin:0.2rem 0 0.6rem 0;">
@@ -56,7 +78,7 @@ def live_clock(timezone: str):
            text-shadow:0 0 8px rgba(0,212,212,0.35);">...</div>
     </div>
     <script>
-      const tz = "__TZ__";
+      const tz = __TZ__;
       const timeFmt = new Intl.DateTimeFormat('en-US', {
         hour: 'numeric', minute: '2-digit', second: '2-digit', hour12: true, timeZone: tz
       });
@@ -71,17 +93,15 @@ def live_clock(timezone: str):
       tick();
       setInterval(tick, 1000);
     </script>
-    """.replace("__TZ__", timezone)
+    """.replace("__TZ__", json.dumps(timezone).replace("<", "\\u003c"))
     components.html(html, height=100, scrolling=False)
 
-# ============================================================
-# CSS
-# ============================================================
 st.markdown("""
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@1,600&display=swap');
 
-.stApp { background-color: #0b0f14; }
+.stApp { background-color: #0b0f14; color: #e8ecf1; color-scheme: dark; }
+[data-testid="stWidgetLabel"] p, [data-testid="stCaptionContainer"] { color: #b9c6d5; }
 
 /* ===== Marca central: Hecho por Fred Wayne ===== */
 .brand-footer { text-align: center; margin-top: 3rem; }
@@ -142,7 +162,8 @@ st.markdown("""
 [data-testid="stTextArea"] textarea::placeholder { color: #5a6b7d !important; }
 
 /* Botones */
-.stButton > button[kind="primary"] {
+.stButton > button[kind="primary"],
+[data-testid="stFormSubmitButton"] button[kind="primaryFormSubmit"] {
     background: #00d4d4 !important; color: #000000 !important;
     border: none !important; border-radius: 8px !important;
     font-weight: 600 !important; width: 100% !important;
@@ -163,165 +184,344 @@ footer {visibility: hidden;}
 </style>
 """, unsafe_allow_html=True)
 
-# ============================================================
-# SUPABASE
-# ============================================================
-@st.cache_resource
-def get_supabase_client() -> Client:
-    try:
-        url = st.secrets["SUPABASE_URL"]
-        key = st.secrets["SUPABASE_KEY"]
-    except Exception:
-        url = os.environ.get("SUPABASE_URL")
-        key = os.environ.get("SUPABASE_KEY")
-    if not url or not key:
-        st.error("Configura SUPABASE_URL y SUPABASE_KEY en .streamlit/secrets.toml")
-        st.stop()
-    return create_client(url, key)
+def log_error(action, exc):
+    # Raw API responses may contain secrets, notes or internal database details.
+    LOG.warning("%s failed (%s)", action, type(exc).__name__)
 
-try:
-    supabase = get_supabase_client()
-    connection_ok = True
-except Exception as e:
-    supabase = None
-    connection_ok = False
-    st.error(f"Supabase error: {e}")
 
-# ============================================================
-# CRUD
-# ============================================================
-def get_requests():
-    if not connection_ok: return []
-    try:
-        r = supabase.table("requests").select("*").order("created_at", desc=True).execute()
-        return r.data or []
-    except Exception as e:
-        st.error(f"Fetch error: {e}")
-        return []
+def public_config():
+    url, key = setting("SUPABASE_URL"), setting("SUPABASE_KEY")
+    if not url or not public_key(key):
+        raise RuntimeError("Missing public Supabase configuration")
+    return url, key
 
-def save_request(date_val, time_val, room, operator, req_type, notes):
-    """Guarda el registro. La fecha y hora SIEMPRE vienen del reloj del sistema
-    (get_local_now()), nunca de lo que el usuario escriba en el formulario."""
-    if not connection_ok: return False
-    try:
-        data = {
-            "date": date_val.strftime("%m/%d/%Y"),
-            "time": time_val.strftime("%I:%M %p"),   # si quieres segundos: "%I:%M:%S %p"
-            "room": room.strip(),
-            "operator": operator,
-            "request_type": req_type,
-            "notes": notes if notes else "—",
-            "status": "Open",
-        }
-        r = supabase.table("requests").insert(data).execute()
-        return bool(r.data)
-    except Exception as e:
-        st.error(f"Save error: {e}")
-        return False
 
-def delete_request(req_id):
-    if not connection_ok: return False
-    try:
-        supabase.table("requests").delete().eq("id", req_id).execute()
-        return True
-    except Exception as e:
-        st.error(f"Delete error: {e}")
-        return False
+def connect(url, key):
+    return create_client(url, key, options=ClientOptions(
+        auto_refresh_token=False, persist_session=False, postgrest_client_timeout=12
+    ))
 
-def update_status(req_id, new_status):
-    if not connection_ok: return False
-    try:
-        supabase.table("requests").update({"status": new_status}).eq("id", req_id).execute()
-        return True
-    except Exception as e:
-        st.error(f"Update error: {e}")
-        return False
 
-def clear_all():
-    if not connection_ok: return False
-    try:
-        supabase.table("requests").delete().neq("id", 0).execute()
-        return True
-    except Exception as e:
-        st.error(f"Clear error: {e}")
-        return False
+@st.cache_data(ttl=60, show_spinner=False)
+def get_catalog(url, key):
+    result = connect(url, key).rpc("hotel_logbook_public_catalog").execute().data
+    if not isinstance(result, dict) or not all(
+        isinstance(result.get(field), list) and all(isinstance(x, str) for x in result[field])
+        for field in ("operators", "request_types")
+    ):
+        raise RuntimeError("Invalid catalog response")
+    return result
 
-def get_operators():
-    if not connection_ok:
-        return ["Fred Wayne", "Maria Garcia", "John Smith", "Sarah Chen"]
-    try:
-        r = supabase.table("operators").select("name").order("name").execute()
-        if r.data: return [row["name"] for row in r.data]
-    except Exception: pass
-    return ["Fred Wayne", "Maria Garcia", "John Smith", "Sarah Chen"]
-
-def get_request_types():
-    if not connection_ok:
-        return ["Housekeeping","Maintenance","Room Service","Concierge",
-                "Transportation","Spa & Wellness","Restaurant Reservation",
-                "Laundry","Wake-up Call","Complaint","Other"]
-    try:
-        r = supabase.table("request_types").select("name").order("name").execute()
-        if r.data: return [row["name"] for row in r.data]
-    except Exception: pass
-    return ["Housekeeping","Maintenance","Room Service","Concierge",
-            "Transportation","Spa & Wellness","Restaurant Reservation",
-            "Laundry","Wake-up Call","Complaint","Other"]
-
-def add_operator(name):
-    if not connection_ok: return False
-    try:
-        supabase.table("operators").insert({"name": name.strip()}).execute()
-        return True
-    except Exception as e:
-        st.error(f"Error: {e}")
-        return False
-
-def del_operator(name):
-    if not connection_ok: return False
-    try:
-        supabase.table("operators").delete().eq("name", name).execute()
-        return True
-    except Exception as e:
-        st.error(f"Error: {e}")
-        return False
-
-def add_req_type(name):
-    if not connection_ok: return False
-    try:
-        supabase.table("request_types").insert({"name": name.strip()}).execute()
-        return True
-    except Exception as e:
-        st.error(f"Error: {e}")
-        return False
-
-def del_req_type(name):
-    if not connection_ok: return False
-    try:
-        supabase.table("request_types").delete().eq("name", name).execute()
-        return True
-    except Exception as e:
-        st.error(f"Error: {e}")
-        return False
-
-# ============================================================
-# SESSION STATE & NAV
-# ============================================================
-if "page" not in st.session_state:
-    st.session_state.page = "new_log"
-
-# Contador de "versión" del formulario: al incrementarse, las llaves de los
-# widgets cambian y Streamlit los recrea vacíos (evita duplicados al guardar).
-if "form_version" not in st.session_state:
-    st.session_state.form_version = 0
-
-# Bandera para mostrar el mensaje de éxito DESPUÉS de limpiar el formulario.
-if "just_saved" not in st.session_state:
-    st.session_state.just_saved = False
 
 def nav_to(page):
     st.session_state.page = page
+
+
+def lock_admin():
+    st.session_state.pop("admin_session", None)
+    st.session_state.pop("private_notice", None)
+    nav_to("new_log")
+
+
+def new_request(catalog):
+    if st.session_state.pop("just_saved", False):
+        st.balloons()
+        st.success("✅ Request saved! Form is clear and ready for a new entry.")
+    if catalog is None:
+        st.error("Could not load operators and request types. Please try again or contact your supervisor.")
+        if st.button("Retry catalogs"):
+            get_catalog.clear()
+            st.rerun()
+        return
+    if not catalog["operators"] or not catalog["request_types"]:
+        st.info("Contact your supervisor to set up operators and request types.")
+        return
+
+    now = get_local_now()
+    st.caption("⏰ The system records the date and time automatically when you save.")
+    st.markdown("""<h3 style="margin:0.2rem 0 0.6rem 0;font-size:1.05rem;font-weight:700;color:#e8ecf1;">Request Details</h3>""",
+                unsafe_allow_html=True)
+    version = st.session_state.get("form_version", 0)
+    with st.form(f"request_{version}", border=False):
+        c1, c2 = st.columns(2)
+        c1.date_input("Date", value=now.date(), disabled=True)
+        c2.time_input("Time", value=now.time(), disabled=True)
+        c3, c4 = st.columns(2)
+        room = c3.text_input("Room #", placeholder="e.g. 538", max_chars=40)
+        operator = c4.selectbox("Operator", catalog["operators"], index=None, placeholder="Choose your name")
+        req_type = st.selectbox("Request Type", catalog["request_types"], index=None, placeholder="Choose a request type")
+        notes = st.text_area("Notes (optional)", placeholder="Additional details...", height=100, max_chars=1000)
+        st.caption("Do not include guest names, payment details or other sensitive information.")
+        submitted = st.form_submit_button("Save Request", type="primary", use_container_width=True)
+    if not submitted:
+        return
+    if not room.strip() or operator not in catalog["operators"] or req_type not in catalog["request_types"]:
+        st.error("Enter the room number and choose an operator and a request type.")
+        return
+    try:
+        body = {"p_room": room.strip(), "p_operator": operator, "p_request_type": req_type, "p_notes": notes.strip()}
+        if connect(*public_config()).rpc("hotel_logbook_public_submit", body).execute().data is not True:
+            raise RuntimeError("Unconfirmed insert")
+    except Exception as exc:
+        log_error("Request save", exc)
+        st.error("Could not confirm the save. Check with your supervisor before sending it again.")
+    else:
+        st.session_state.form_version = version + 1
+        st.session_state.just_saved = True
+        st.rerun()
+
+
+@st.cache_resource
+def login_budget():
+    # Process-wide limit, including fresh browser sessions. No passwords or IPs retained.
+    return Lock(), deque()
+
+
+def take_login_attempt():
+    lock, attempts = login_budget()
+    with lock:
+        now = monotonic()
+        while attempts and now - attempts[0] >= 60:
+            attempts.popleft()
+        if len(attempts) >= 20:
+            return False
+        attempts.append(now)
+        return True
+
+
+def password_version(password):
+    return hashlib.sha256(password.encode("utf-8")).digest()
+
+
+def is_unlocked(password):
+    session = st.session_state.get("admin_session")
+    if not session:
+        return False
+    expires, version = session
+    if 16 <= len(password) <= 256 and monotonic() < expires and hmac.compare_digest(version, password_version(password)):
+        return True
+    st.session_state.pop("admin_session", None)
+    st.session_state.pop("private_notice", None)
+    return False
+
+
+def require_admin(unlocked, password):
+    if unlocked:
+        return True
+    if len(password) < 16 or len(password) > 256:
+        st.error("Admin access is not configured. Ask your supervisor to check Streamlit Secrets.")
+        return False
+    st.caption("Enter the administrator password to open View Logs, Stats and Admin.")
+    with st.form("admin_unlock", clear_on_submit=True, border=False):
+        supplied = st.text_input("Administrator password", type="password", max_chars=256)
+        submitted = st.form_submit_button("Unlock", type="primary")
+    if submitted:
+        if not take_login_attempt():
+            st.warning("Too many attempts. Wait a moment and try again.")
+        elif hmac.compare_digest(supplied.encode("utf-8"), password.encode("utf-8")):
+            st.session_state.admin_session = (monotonic() + ADMIN_SESSION_SECONDS, password_version(password))
+            st.rerun()
+        else:
+            st.error("Incorrect administrator password.")
+    return False
+
+
+def private_client():
+    # Defense in depth: no privileged connection is created in the public route.
+    if st.session_state.page not in ("view_logs", "stats", "admin") or not is_unlocked(setting("ADMIN_PASSWORD")):
+        return None
+    url = setting("SUPABASE_URL")
+    key = setting("SUPABASE_SERVICE_ROLE_KEY")
+    if not url or not admin_key(key):
+        st.error("Admin database access is not configured. Check SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in Streamlit Secrets.")
+        return None
+    try:
+        return connect(url, key)
+    except Exception as exc:
+        log_error("Admin database connection", exc)
+        st.error("Could not connect to the admin database. Check Streamlit Secrets.")
+        return None
+
+
+def get_requests(db):
+    rows, before = [], None
+    while True:
+        query = db.table("requests").select(REQUEST_COLUMNS).order("id", desc=True).limit(PAGE_SIZE)
+        if before is not None:
+            query = query.lt("id", before)
+        page = query.execute().data
+        if not isinstance(page, list):
+            raise RuntimeError("Unexpected request response")
+        if not page:
+            return sorted(rows, key=lambda row: row.get("created_at") or "", reverse=True)
+        next_before = page[-1]["id"]
+        if before is not None and next_before >= before:
+            raise RuntimeError("Request pagination cursor did not advance")
+        rows.extend(page)
+        before = next_before
+
+
+def load_requests(db):
+    try:
+        return get_requests(db)
+    except Exception as exc:
+        log_error("Request load", exc)
+        st.error("Could not load requests. Check the admin database key and permissions, then try again.")
+        if st.button("Retry", key="retry_requests"):
+            st.rerun()
+        return None
+
+
+def notify(message):
+    st.session_state.private_notice = message
     st.rerun()
+
+
+def show_notice():
+    message = st.session_state.pop("private_notice", None)
+    if message:
+        st.success(message)
+
+
+def view_requests(db):
+    show_notice()
+    reqs = load_requests(db)
+    if reqs is None:
+        return
+    if not reqs:
+        st.info("No requests logged yet.")
+        return
+    df = pd.DataFrame(reqs)
+    f1, f2, f3 = st.columns(3)
+    types = sorted(df["request_type"].dropna().unique())
+    operators = sorted(df["operator"].dropna().unique())
+    ft = f1.selectbox("Filter by Type", [None] + types, format_func=lambda v: "All" if v is None else v, key="ft1")
+    fo = f2.selectbox("Filter by Operator", [None] + operators, format_func=lambda v: "All" if v is None else v, key="fo1")
+    fr = f3.text_input("Search Room #", placeholder="e.g. 538", key="fr1")
+    if ft is not None:
+        df = df[df["request_type"] == ft]
+    if fo is not None:
+        df = df[df["operator"] == fo]
+    if fr.strip():
+        df = df[df["room"].astype(str).str.contains(fr.strip(), case=False, na=False, regex=False)]
+    if df.empty:
+        st.info("No requests match your filters.")
+        return
+    disp = df[list(CSV_COLUMNS[:-1])].copy()
+    disp.columns = [c.replace("_", " ").title() for c in disp.columns]
+    st.dataframe(disp, use_container_width=True, hide_index=True)
+    st.caption(f"Showing {len(disp)} request(s)")
+    st.markdown("<h4 style='color:#e8ecf1;margin-top:1.2rem;'>Actions</h4>", unsafe_allow_html=True)
+    a1, a2, a3 = st.columns([1, 1, 3])
+    req_id = a1.number_input("Request ID", min_value=1, step=1, key="request_id")
+    confirm_delete = a2.checkbox(f"Confirm delete #{int(req_id)}", key=f"confirm_{int(req_id)}")
+    delete = a2.button("🗑️ Delete", disabled=not confirm_delete)
+    status = a3.selectbox("Update Status", STATUS_OPTIONS)
+    update = a3.button("🔄 Update")
+    if not (delete or update):
+        return
+    if req_id not in df["id"].values:
+        st.error("That ID is not in the filtered list.")
+        return
+    try:
+        table = db.table("requests")
+        query = table.delete() if delete else table.update({"status": status})
+        if not query.eq("id", int(req_id)).execute().data:
+            st.warning("No change was confirmed. Refresh the list and check the request ID.")
+            return
+    except Exception as exc:
+        log_error("Request change", exc)
+        st.error("Could not confirm the change. Refresh the list before trying again.")
+    else:
+        notify("Request deleted." if delete else f"Updated to {status}.")
+
+
+def manage_catalog(db, table, title, singular):
+    st.markdown(f"<h4 style='color:#e8ecf1;'>Manage {title}</h4>", unsafe_allow_html=True)
+    try:
+        names, last = [], None
+        while True:
+            query = db.table(table).select("name").order("name").limit(PAGE_SIZE)
+            if last is not None:
+                query = query.gt("name", last)
+            page = query.execute().data
+            if not isinstance(page, list):
+                raise RuntimeError("Unexpected catalog response")
+            if not page:
+                break
+            if page[-1]["name"] == last:
+                raise RuntimeError("Catalog pagination cursor did not advance")
+            last = page[-1]["name"]
+            names.extend(row["name"] for row in page if row["name"])
+        names = list(dict.fromkeys(names))
+    except Exception as exc:
+        log_error("Admin catalog load", exc)
+        st.error(f"Could not load {title.lower()}.")
+        return
+    remove = None
+    for i, name in enumerate(names, 1):
+        c1, c2 = st.columns([4, 1])
+        name_key = hashlib.sha256(name.encode("utf-8")).hexdigest()
+        c1.text_input(f"{singular} {i}", value=name, key=f"{table}_show_{name_key}", disabled=True)
+        if c2.button("🗑️", key=f"{table}_remove_{name_key}", disabled=len(names) <= 1, help=f"Remove {name} from the catalog; history stays unchanged"):
+            remove = name
+    with st.form(f"add_{table}", clear_on_submit=True, border=False):
+        name = st.text_input(f"Add New {singular}", max_chars=100)
+        add = st.form_submit_button(f"➕ Add {singular}", type="primary", use_container_width=True)
+    if remove is None and not add:
+        return
+    name = name.strip()
+    if remove is None and (not name or name in names):
+        st.warning("Enter a new name that is not already in the catalog.")
+        return
+    try:
+        query = db.table(table).delete().eq("name", remove) if remove is not None else db.table(table).insert({"name": name})
+        if not query.execute().data:
+            raise RuntimeError("Unconfirmed catalog change")
+    except Exception as exc:
+        log_error("Catalog change", exc)
+        st.error("Could not confirm the catalog change.")
+    else:
+        get_catalog.clear()
+        notify("Catalog updated.")
+
+
+def csv_cell(value):
+    if isinstance(value, str) and (value.startswith(("\t", "\r", "\n")) or value.lstrip().startswith(("=", "+", "-", "@"))):
+        return "'" + value
+    return value
+
+
+def admin_page(db):
+    show_notice()
+    tab1, tab2, tab3 = st.tabs(["👤 Operators", "🏷️ Request Types", "💾 Data"])
+    with tab1:
+        manage_catalog(db, "operators", "Operators", "Operator")
+    with tab2:
+        manage_catalog(db, "request_types", "Request Types", "Type")
+    with tab3:
+        st.markdown("<h4 style='color:#e8ecf1;'>Data Management</h4>", unsafe_allow_html=True)
+        if st.button("Prepare CSV", type="primary"):
+            reqs = load_requests(db)
+            if reqs is None:
+                return
+            if not reqs:
+                st.info("No requests logged yet.")
+                return
+            rows = [{col: csv_cell(row.get(col)) for col in CSV_COLUMNS} for row in reqs]
+            csv = pd.DataFrame(rows, columns=CSV_COLUMNS).to_csv(index=False).encode("utf-8-sig")
+            st.caption(f"Total requests: {len(reqs)}")
+            if len(csv) > 2_000_000:
+                st.warning("This export is too large for an in-app download. Export from the private Supabase dashboard instead.")
+                return
+            # Inline in the unlocked session only; no shared Streamlit media URL.
+            payload = b64encode(csv).decode("ascii")
+            filename = f"hotel_logbook_{get_local_now():%Y%m%d}.csv"
+            components.html(
+                f'<a style="font:600 15px sans-serif;color:#00d4d4" download="{filename}" '
+                f'href="data:text/csv;base64,{payload}">Download CSV</a>', height=35
+            )
+
 
 def get_stats(data):
     df = pd.DataFrame(data)
@@ -329,16 +529,61 @@ def get_stats(data):
         return {"total":0,"today":0,"by_type":pd.DataFrame(),"by_operator":pd.DataFrame()}
     today = get_local_now().strftime("%m/%d/%Y")
     total = len(df)
-    today_c = len(df[df["date"]==today])
+    today_iso = get_local_now().strftime("%Y-%m-%d")
+    today_c = int(df["date"].isin([today, today_iso]).sum())
     bt = df["request_type"].value_counts().reset_index()
     bt.columns = ["Request Type","Count"]
     bo = df["operator"].value_counts().reset_index()
     bo.columns = ["Operator","Count"]
     return {"total":total,"today":today_c,"by_type":bt,"by_operator":bo}
 
-# ============================================================
-# LAYOUT
-# ============================================================
+def show_stats(reqs, catalog):
+    stats = get_stats(reqs)
+
+    m1, m2, m3, m4 = st.columns(4)
+    with m1: st.metric("Total Requests", stats["total"])
+    with m2: st.metric("Today's Requests", stats["today"])
+    with m3: st.metric("Active Operators", len(catalog["operators"]) if catalog is not None else "—")
+    with m4: st.metric("Request Types", len(catalog["request_types"]) if catalog is not None else "—")
+
+    st.markdown("<hr style='border-color:#1e2a38; margin:1.2rem 0;'>", unsafe_allow_html=True)
+
+    if stats["total"] > 0:
+        g1, g2 = st.columns(2)
+        with g1:
+            st.markdown("<h4 style='color:#e8ecf1;'>Requests by Type</h4>", unsafe_allow_html=True)
+            st.bar_chart(stats["by_type"].set_index("Request Type"), use_container_width=True, color="#00d4d4")
+        with g2:
+            st.markdown("<h4 style='color:#e8ecf1;'>Requests by Operator</h4>", unsafe_allow_html=True)
+            st.bar_chart(stats["by_operator"].set_index("Operator"), use_container_width=True, color="#00d4d4")
+
+        st.markdown("<h4 style='color:#e8ecf1; margin-top:1.2rem;'>Recent Activity</h4>", unsafe_allow_html=True)
+        rdf = pd.DataFrame(reqs[:10])
+        if not rdf.empty and all(c in rdf.columns for c in ["date","time","room","operator","request_type"]):
+            rdf = rdf[["date","time","room","operator","request_type"]]
+            rdf.columns = ["Date","Time","Room","Operator","Type"]
+            st.dataframe(rdf, use_container_width=True, hide_index=True)
+    else:
+        st.info("No data available yet.")
+
+
+
+st.session_state.setdefault("page", "new_log")
+password = setting("ADMIN_PASSWORD")
+unlocked = is_unlocked(password)
+if unlocked and hasattr(st, "fragment"):
+    @st.fragment(run_every=15)
+    def admin_expiry_watch():
+        if not is_unlocked(setting("ADMIN_PASSWORD")):
+            st.rerun()
+
+    admin_expiry_watch()
+try:
+    catalog = get_catalog(*public_config())
+except Exception as exc:
+    log_error("Catalog load", exc)
+    catalog = None
+
 sidebar_col, main_col = st.columns([0.55, 4])
 
 # ---------- SIDEBAR ----------
@@ -365,10 +610,13 @@ with sidebar_col:
 
     for pid, icon, label in pages:
         btn_type = "primary" if st.session_state.page == pid else "secondary"
-        if st.button(f"{icon}  {label}", key=f"nav_{pid}", type=btn_type, use_container_width=True):
-            nav_to(pid)
+        st.button(f"{icon}  {label}", key=f"nav_{pid}", type=btn_type,
+                  use_container_width=True, on_click=nav_to, args=(pid,))
 
-    if connection_ok:
+    if unlocked:
+        st.button("Lock admin", key="lock_admin", use_container_width=True, on_click=lock_admin)
+
+    if catalog is not None:
         st.markdown("""
         <div style="margin-top:0.8rem; padding:0.35rem; background:rgba(46,213,115,0.1); border:1px solid rgba(46,213,115,0.3); border-radius:6px; text-align:center;">
             <span style="color:#2ed573; font-size:0.7rem; font-weight:600;">🟢 Connected</span>
@@ -377,7 +625,7 @@ with sidebar_col:
     else:
         st.markdown("""
         <div style="margin-top:0.8rem; padding:0.35rem; background:rgba(255,71,87,0.1); border:1px solid rgba(255,71,87,0.3); border-radius:6px; text-align:center;">
-            <span style="color:#ff4757; font-size:0.7rem; font-weight:600;">🔴 Disconnected</span>
+            <span style="color:#ff4757; font-size:0.7rem; font-weight:600;">🔴 Catalog unavailable</span>
         </div>
         """, unsafe_allow_html=True)
 
@@ -397,16 +645,12 @@ with sidebar_col:
         # Logo grande y centrado
         left_spacer, logo_col, right_spacer = st.columns([0.3, 3, 0.3])
         with logo_col:
-            st.image("LogoWayne.png", use_container_width=True)
+            st.image(str(APP_DIR / "LogoWayne.png"), use_container_width=True)
     except Exception:
         st.caption("LogoWayne.png not found", help="Place LogoWayne.png in the same folder as this script")
 
-# ============================================================
-# CONTENIDO PRINCIPAL
-# ============================================================
-with main_col:
 
-    # ===== RELOJ EN VIVO (hora con segundos + fecha completa), alineado a la derecha =====
+with main_col:
     live_clock(TIMEZONE)
 
     # ==================== NEW LOG ====================
@@ -419,57 +663,7 @@ with main_col:
         <p style="color:#5a6b7d; margin-bottom:1.2rem; font-size:0.9rem;">Log a new guest request</p>
         """, unsafe_allow_html=True)
 
-        # Mensaje de éxito que sobrevive al reseteo del formulario
-        if st.session_state.just_saved:
-            st.balloons()
-            st.success("✅ Request saved! Form is clear and ready for a new entry.")
-            st.session_state.just_saved = False
-
-        operators = get_operators()
-        request_types = get_request_types()
-
-        # Fecha y hora del sistema como valores por defecto del formulario
-        now_local = get_local_now()
-        current_date = now_local.date()
-        current_time = now_local.time()
-
-        st.caption("⏰ When you save, the date & time are taken automatically from the system clock.")
-
-        # Versión actual del formulario (cambia tras cada guardado exitoso)
-        fv = st.session_state.form_version
-
-        st.markdown("""
-        <h3 style="margin:0.2rem 0 0.6rem 0; font-size:1.05rem; font-weight:700; color:#e8ecf1;">Request Details</h3>
-        """, unsafe_allow_html=True)
-
-        c1, c2 = st.columns(2)
-        with c1:
-            d = st.date_input("Date", value=current_date, key=f"d1_{fv}")
-        with c2:
-            t = st.time_input("Time", value=current_time, key=f"t1_{fv}")
-
-        c3, c4 = st.columns(2)
-        with c3:
-            room = st.text_input("Room #", placeholder="e.g. 538", key=f"r1_{fv}")
-        with c4:
-            op = st.selectbox("Operator", options=operators, key=f"o1_{fv}")
-
-        rt = st.selectbox("Request Type", options=request_types, key=f"rt1_{fv}")
-        notes = st.text_area("Notes (optional)", placeholder="Additional details...", height=100, key=f"n1_{fv}")
-
-        if st.button("Save Request", type="primary", use_container_width=True, key="save1"):
-            if not room.strip():
-                st.error("⚠️ Please enter a room number.")
-            else:
-                # Se guarda SIEMPRE con la fecha y hora exacta del sistema
-                save_now = get_local_now()
-                if save_request(save_now.date(), save_now.time(), room.strip(), op, rt, notes):
-                    # Limpiar el formulario: nueva versión de llaves => campos vacíos
-                    st.session_state.form_version += 1
-                    st.session_state.just_saved = True
-                    st.rerun()
-                else:
-                    st.error("❌ Failed to save.")
+        new_request(catalog)
 
     # ==================== VIEW LOGS ====================
     elif st.session_state.page == "view_logs":
@@ -481,66 +675,10 @@ with main_col:
         <p style="color:#5a6b7d; margin-bottom:1.2rem; font-size:0.9rem;">Review all logged guest requests</p>
         """, unsafe_allow_html=True)
 
-        reqs = get_requests()
-        operators = get_operators()
-        request_types = get_request_types()
-
-        st.markdown("""
-        <div style="background:#151c24; border:1px solid #1e2a38; border-radius:12px; padding:1rem 1.5rem; margin-bottom:1rem;">
-        """, unsafe_allow_html=True)
-        f1, f2, f3 = st.columns(3)
-        with f1:
-            ft = st.selectbox("Filter by Type", ["All"] + request_types, key="ft1")
-        with f2:
-            fo = st.selectbox("Filter by Operator", ["All"] + operators, key="fo1")
-        with f3:
-            fr = st.text_input("Search Room #", placeholder="e.g. 538", key="fr1")
-        st.markdown("</div>", unsafe_allow_html=True)
-
-        df = pd.DataFrame(reqs)
-        if not df.empty:
-            if ft != "All":
-                df = df[df["request_type"] == ft]
-            if fo != "All":
-                df = df[df["operator"] == fo]
-            if fr.strip():
-                df = df[df["room"].astype(str).str.contains(fr.strip(), case=False, na=False)]
-
-            if not df.empty:
-                cols = ["id","date","time","room","operator","request_type","notes","status"]
-                avail = [c for c in cols if c in df.columns]
-                disp = df[avail].copy()
-                disp.columns = [c.replace("_"," ").title() for c in avail]
-                st.dataframe(disp, use_container_width=True, hide_index=True)
-                st.caption(f"Showing {len(disp)} request(s)")
-
-                st.markdown("<h4 style='color:#e8ecf1; margin-top:1.2rem;'>Actions</h4>", unsafe_allow_html=True)
-                a1, a2, a3 = st.columns([1,1,3])
-                with a1:
-                    del_id = st.number_input("Request ID", min_value=1, step=1, key="del1")
-                with a2:
-                    st.write("")
-                    st.write("")
-                    if st.button("🗑️ Delete", type="secondary", key="bdel1"):
-                        if del_id in df["id"].values:
-                            if delete_request(int(del_id)):
-                                st.success("✅ Deleted!")
-                                st.rerun()
-                        else:
-                            st.error("ID not found.")
-                with a3:
-                    ns = st.selectbox("Update Status", ["Open","In Progress","Completed","Cancelled"], key="ns1")
-                    if st.button("🔄 Update", type="secondary", key="bupd1"):
-                        if del_id in df["id"].values:
-                            if update_status(int(del_id), ns):
-                                st.success(f"✅ Updated to {ns}!")
-                                st.rerun()
-                        else:
-                            st.error("ID not found.")
-            else:
-                st.info("No requests match your filters.")
-        else:
-            st.info("No requests logged yet.")
+        if require_admin(unlocked, password):
+            db = private_client()
+            if db is not None:
+                view_requests(db)
 
     # ==================== STATS ====================
     elif st.session_state.page == "stats":
@@ -552,36 +690,12 @@ with main_col:
         <p style="color:#5a6b7d; margin-bottom:1.2rem; font-size:0.9rem;">Overview of guest request activity</p>
         """, unsafe_allow_html=True)
 
-        reqs = get_requests()
-        operators = get_operators()
-        request_types = get_request_types()
-        stats = get_stats(reqs)
-
-        m1, m2, m3, m4 = st.columns(4)
-        with m1: st.metric("Total Requests", stats["total"])
-        with m2: st.metric("Today's Requests", stats["today"])
-        with m3: st.metric("Active Operators", len(operators))
-        with m4: st.metric("Request Types", len(request_types))
-
-        st.markdown("<hr style='border-color:#1e2a38; margin:1.2rem 0;'>", unsafe_allow_html=True)
-
-        if stats["total"] > 0:
-            g1, g2 = st.columns(2)
-            with g1:
-                st.markdown("<h4 style='color:#e8ecf1;'>Requests by Type</h4>", unsafe_allow_html=True)
-                st.bar_chart(stats["by_type"].set_index("Request Type"), use_container_width=True, color="#00d4d4")
-            with g2:
-                st.markdown("<h4 style='color:#e8ecf1;'>Requests by Operator</h4>", unsafe_allow_html=True)
-                st.bar_chart(stats["by_operator"].set_index("Operator"), use_container_width=True, color="#00d4d4")
-
-            st.markdown("<h4 style='color:#e8ecf1; margin-top:1.2rem;'>Recent Activity</h4>", unsafe_allow_html=True)
-            rdf = pd.DataFrame(reqs[:10])
-            if not rdf.empty and all(c in rdf.columns for c in ["date","time","room","operator","request_type"]):
-                rdf = rdf[["date","time","room","operator","request_type"]]
-                rdf.columns = ["Date","Time","Room","Operator","Type"]
-                st.dataframe(rdf, use_container_width=True, hide_index=True)
-        else:
-            st.info("No data available yet.")
+        if require_admin(unlocked, password):
+            db = private_client()
+            if db is not None:
+                reqs = load_requests(db)
+                if reqs is not None:
+                    show_stats(reqs, catalog)
 
     # ==================== ADMIN ====================
     elif st.session_state.page == "admin":
@@ -593,95 +707,10 @@ with main_col:
         <p style="color:#5a6b7d; margin-bottom:1.2rem; font-size:0.9rem;">Manage operators, request types and data</p>
         """, unsafe_allow_html=True)
 
-        tab1, tab2, tab3 = st.tabs(["👤 Operators", "🏷️ Request Types", "💾 Data"])
-
-        with tab1:
-            st.markdown("<h4 style='color:#e8ecf1;'>Manage Operators</h4>", unsafe_allow_html=True)
-            operators = get_operators()
-
-            for i, op in enumerate(operators):
-                oc1, oc2 = st.columns([4,1])
-                with oc1:
-                    st.text_input(f"Operator {i+1}", value=op, key=f"op_{i}", disabled=True)
-                with oc2:
-                    if st.button("🗑️", key=f"dop_{i}"):
-                        if len(operators) > 1:
-                            if del_operator(op):
-                                st.success(f"Removed {op}")
-                                st.rerun()
-                        else:
-                            st.error("Need at least one operator.")
-
-            st.markdown("<hr style='border-color:#1e2a38; margin:1rem 0;'>", unsafe_allow_html=True)
-            new_op = st.text_input("Add New Operator", placeholder="Enter name...", key="nop")
-            if st.button("➕ Add Operator", type="primary", key="bop"):
-                if new_op.strip() and new_op.strip() not in operators:
-                    if add_operator(new_op.strip()):
-                        st.success(f"Added {new_op.strip()}")
-                        st.rerun()
-                    else:
-                        st.error("Failed to add.")
-                elif new_op.strip() in operators:
-                    st.warning("Already exists.")
-                else:
-                    st.error("Please enter a name.")
-
-        with tab2:
-            st.markdown("<h4 style='color:#e8ecf1;'>Manage Request Types</h4>", unsafe_allow_html=True)
-            request_types = get_request_types()
-
-            for i, rt in enumerate(request_types):
-                rc1, rc2 = st.columns([4,1])
-                with rc1:
-                    st.text_input(f"Type {i+1}", value=rt, key=f"rt_{i}", disabled=True)
-                with rc2:
-                    if st.button("🗑️", key=f"drt_{i}"):
-                        if len(request_types) > 1:
-                            if del_req_type(rt):
-                                st.success(f"Removed {rt}")
-                                st.rerun()
-                        else:
-                            st.error("Need at least one type.")
-
-            st.markdown("<hr style='border-color:#1e2a38; margin:1rem 0;'>", unsafe_allow_html=True)
-            new_rt = st.text_input("Add New Request Type", placeholder="Enter type...", key="nrt")
-            if st.button("➕ Add Type", type="primary", key="brt"):
-                if new_rt.strip() and new_rt.strip() not in request_types:
-                    if add_req_type(new_rt.strip()):
-                        st.success(f"Added {new_rt.strip()}")
-                        st.rerun()
-                    else:
-                        st.error("Failed to add.")
-                elif new_rt.strip() in request_types:
-                    st.warning("Already exists.")
-                else:
-                    st.error("Please enter a type.")
-
-        with tab3:
-            st.markdown("<h4 style='color:#e8ecf1;'>Data Management</h4>", unsafe_allow_html=True)
-            reqs = get_requests()
-            st.markdown(f"<p>Total requests: <strong style='color:#00d4d4;'>{len(reqs)}</strong></p>", unsafe_allow_html=True)
-
-            dc1, dc2 = st.columns(2)
-            with dc1:
-                if st.button("🗑️ Clear All", type="secondary", key="bclr"):
-                    if clear_all():
-                        st.success("Cleared!")
-                        st.rerun()
-                    else:
-                        st.error("Failed.")
-            with dc2:
-                if reqs:
-                    dfe = pd.DataFrame(reqs)
-                    csv = dfe.to_csv(index=False).encode("utf-8")
-                    st.download_button(
-                        label="📥 Export CSV",
-                        data=csv,
-                        file_name=f"hotel_logbook_{get_local_now().strftime('%Y%m%d')}.csv",
-                        mime="text/csv",
-                        type="primary",
-                        key="bexp"
-                    )
+        if require_admin(unlocked, password):
+            db = private_client()
+            if db is not None:
+                admin_page(db)
 
     # ===== Marca central (aparece al final del contenido, en el área central de la app) =====
     st.markdown("""
@@ -690,3 +719,4 @@ with main_col:
         <div class="brand-dept">Concierge Department</div>
     </div>
     """, unsafe_allow_html=True)
+
