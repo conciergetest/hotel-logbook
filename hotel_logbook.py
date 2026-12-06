@@ -6,7 +6,7 @@
 
 Si aún no ejecutaste el SQL, el indicador de completados muestra `—`. La primera vez que cierres una solicitud después de instalar el SQL, quedará registrada su fecha real de cierre.
 
-```python
+#```python
 import hashlib
 import hmac
 import json
