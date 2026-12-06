@@ -1,8 +1,12 @@
-# Hotel Logbook — New Log más compacto
+# Hotel Logbook — Stats
 
-# Solo cambió **New Log**: fecha y hora automáticas, menos campos y el último operador se conserva en la pestaña después de guardar. Para aplicar el cambio, descarga el archivo **`hotel_logbook.py`** adjunto y reemplázalo en GitHub. No copies las marcas del bloque de código. No hay que cambiar Supabase ni Streamlit Secrets.
+1. En **Supabase → SQL Editor**, ejecuta una vez `activar_completados_hoy.sql`. Registra la fecha real cuando una solicitud pasa a `Completed`. No borra registros ni asigna fechas a completados históricos.
+2. En GitHub, reemplaza `hotel_logbook.py` con el archivo `.py` adjunto; no copies las marcas del bloque de este panel. No cambies los Secrets ni `LogoWayne.png`.
+3. Abre **Stats** con la contraseña habitual. **Pending** cuenta `Open`, **In Progress** cuenta las solicitudes en curso y **Completed Today** cuenta las solicitudes que siguen completadas y se cerraron hoy, según la hora del hotel. Los filtros de **Today / Last 7 days / Last 30 days** cambian los gráficos y la actividad reciente, no los tres indicadores.
 
-# ```python
+Si aún no ejecutaste el SQL, el indicador de completados muestra `—`. La primera vez que cierres una solicitud después de instalar el SQL, quedará registrada su fecha real de cierre.
+
+```python
 import hashlib
 import hmac
 import json
@@ -10,15 +14,17 @@ import logging
 import os
 from base64 import b64encode, urlsafe_b64decode
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from threading import Lock
 from time import monotonic
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import altair as alt
 import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
+from postgrest.exceptions import APIError
 from supabase import ClientOptions, create_client
 
 APP_DIR = Path(__file__).resolve().parent
@@ -350,10 +356,10 @@ def private_client():
         return None
 
 
-def get_requests(db):
+def get_requests(db, columns=REQUEST_COLUMNS):
     rows, before = [], None
     while True:
-        query = db.table("requests").select(REQUEST_COLUMNS).order("id", desc=True).limit(PAGE_SIZE)
+        query = db.table("requests").select(columns).order("id", desc=True).limit(PAGE_SIZE)
         if before is not None:
             query = query.lt("id", before)
         page = query.execute().data
@@ -530,48 +536,113 @@ def admin_page(db):
             )
 
 
-def get_stats(data):
-    df = pd.DataFrame(data)
-    if df.empty:
-        return {"total":0,"today":0,"by_type":pd.DataFrame(),"by_operator":pd.DataFrame()}
-    today = get_local_now().strftime("%m/%d/%Y")
-    total = len(df)
-    today_iso = get_local_now().strftime("%Y-%m-%d")
-    today_c = int(df["date"].isin([today, today_iso]).sum())
-    bt = df["request_type"].value_counts().reset_index()
-    bt.columns = ["Request Type","Count"]
-    bo = df["operator"].value_counts().reset_index()
-    bo.columns = ["Operator","Count"]
-    return {"total":total,"today":today_c,"by_type":bt,"by_operator":bo}
+def load_stats_requests(db):
+    try:
+        try:
+            return get_requests(db, REQUEST_COLUMNS + ",completed_at"), True
+        except APIError as exc:
+            if exc.code not in ("42703", "PGRST204") or "completed_at" not in str(exc.message):
+                raise
+            return get_requests(db), False
+    except Exception as exc:
+        log_error("Statistics load", exc)
+        st.error("Could not load statistics. Try again or check the admin database permissions.")
+        if st.button("Retry", key="retry_stats"):
+            st.rerun()
+        return None, False
 
-def show_stats(reqs, catalog):
-    stats = get_stats(reqs)
 
-    m1, m2, m3, m4 = st.columns(4)
-    with m1: st.metric("Total Requests", stats["total"])
-    with m2: st.metric("Today's Requests", stats["today"])
-    with m3: st.metric("Active Operators", len(catalog["operators"]) if catalog is not None else "—")
-    with m4: st.metric("Request Types", len(catalog["request_types"]) if catalog is not None else "—")
+def timestamp_day(value, zone):
+    if not value:
+        return None
+    try:
+        stamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    # A timestamptz from Supabase always has an offset. Don't guess one.
+    return stamp.astimezone(zone).date() if stamp.tzinfo is not None else None
 
-    st.markdown("<hr style='border-color:#1e2a38; margin:1.2rem 0;'>", unsafe_allow_html=True)
 
-    if stats["total"] > 0:
-        g1, g2 = st.columns(2)
-        with g1:
-            st.markdown("<h4 style='color:#e8ecf1;'>Requests by Type</h4>", unsafe_allow_html=True)
-            st.bar_chart(stats["by_type"].set_index("Request Type"), use_container_width=True, color="#00d4d4")
-        with g2:
-            st.markdown("<h4 style='color:#e8ecf1;'>Requests by Operator</h4>", unsafe_allow_html=True)
-            st.bar_chart(stats["by_operator"].set_index("Operator"), use_container_width=True, color="#00d4d4")
+def request_day(row, zone):
+    value = str(row.get("date") or "").strip()
+    for date_format in ("%Y-%m-%d", "%m/%d/%Y"):
+        try:
+            return datetime.strptime(value, date_format).date()
+        except ValueError:
+            continue
+    return timestamp_day(row.get("created_at"), zone)
 
-        st.markdown("<h4 style='color:#e8ecf1; margin-top:1.2rem;'>Recent Activity</h4>", unsafe_allow_html=True)
-        rdf = pd.DataFrame(reqs[:10])
-        if not rdf.empty and all(c in rdf.columns for c in ["date","time","room","operator","request_type"]):
-            rdf = rdf[["date","time","room","operator","request_type"]]
-            rdf.columns = ["Date","Time","Room","Operator","Type"]
-            st.dataframe(rdf, use_container_width=True, hide_index=True)
-    else:
-        st.info("No data available yet.")
+
+def stats_summary(reqs, now, days):
+    today = now.date()
+    first = today - timedelta(days=days - 1)
+    counts = {"Open": 0, "In Progress": 0, "Completed Today": 0}
+    activity = []
+    for row in reqs:
+        status = row.get("status")
+        if status in ("Open", "In Progress"):
+            counts[status] += 1
+        elif status == "Completed" and timestamp_day(row.get("completed_at"), now.tzinfo) == today:
+            counts["Completed Today"] += 1
+        day = request_day(row, now.tzinfo)
+        if day is not None and first <= day <= today:
+            activity.append(row)
+    return counts, activity, first
+
+
+def stats_bar_chart(frame, field, title):
+    st.markdown(f"<h4 style='color:#e8ecf1;'>{title}</h4>", unsafe_allow_html=True)
+    labels = frame[field].fillna("").astype(str).str.strip().replace("", "Unknown")
+    data = labels.value_counts().rename_axis("Label").reset_index(name="Requests")
+    data = data.sort_values(["Requests", "Label"], ascending=[False, True]).reset_index(drop=True)
+    chart = (
+        alt.Chart(data)
+        .mark_bar(color="#00d4d4", cornerRadiusEnd=4)
+        .encode(
+            x=alt.X("Requests:Q", axis=alt.Axis(tickMinStep=1), title="Requests"),
+            y=alt.Y("Label:N", sort=data["Label"].tolist(), title=None,
+                    axis=alt.Axis(labelAngle=0, labelLimit=240)),
+            tooltip=[alt.Tooltip("Label:N", title=title.removeprefix("Requests by ")),
+                     alt.Tooltip("Requests:Q", format="d")],
+        )
+        .properties(height=max(120, 28 * len(data)))
+    )
+    st.altair_chart(chart, use_container_width=True)
+
+
+def show_stats(reqs, tracks_completions):
+    now = get_local_now()
+    # Snapshot counters always refer to today/current status, not the activity filter.
+    top = st.container()
+    label = st.radio("Activity range", ["Today", "Last 7 days", "Last 30 days"], index=1,
+                     horizontal=True, key="stats_activity_range")
+    counts, activity, first = stats_summary(reqs, now, {"Today": 1, "Last 7 days": 7, "Last 30 days": 30}[label])
+    with top:
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Pending", counts["Open"], help="All requests currently marked Open.")
+        m2.metric("In Progress", counts["In Progress"], help="All requests currently marked In Progress.")
+        m3.metric("Completed Today", counts["Completed Today"] if tracks_completions else "—",
+                  help="Requests still marked Completed that were closed today, in the hotel time zone.")
+        if tracks_completions:
+            st.caption("Completed Today counts only recorded closure dates. Older closures may not have a date.")
+        else:
+            st.caption("Install the completion tracking SQL in Supabase to enable Completed Today.")
+        st.divider()
+
+    st.caption(f"{len(activity)} request(s) logged · {first:%b %d, %Y} – {now:%b %d, %Y} · {TIMEZONE}")
+    if not activity:
+        st.info("No requests were logged in this date range.")
+        return
+    frame = pd.DataFrame(activity)
+    g1, g2 = st.columns(2)
+    with g1:
+        stats_bar_chart(frame, "request_type", "Requests by Type")
+    with g2:
+        stats_bar_chart(frame, "operator", "Requests by Operator")
+    st.markdown("<h4 style='color:#e8ecf1; margin-top:1.2rem;'>Recent Activity</h4>", unsafe_allow_html=True)
+    recent = frame.head(10)[["date", "time", "room", "operator", "request_type", "status"]].copy()
+    recent.columns = ["Date", "Time", "Room", "Operator", "Type", "Status"]
+    st.dataframe(recent, use_container_width=True, hide_index=True)
 
 
 
@@ -700,9 +771,9 @@ with main_col:
         if require_admin(unlocked, password):
             db = private_client()
             if db is not None:
-                reqs = load_requests(db)
+                reqs, tracks_completions = load_stats_requests(db)
                 if reqs is not None:
-                    show_stats(reqs, catalog)
+                    show_stats(reqs, tracks_completions)
 
     # ==================== ADMIN ====================
     elif st.session_state.page == "admin":
@@ -726,6 +797,7 @@ with main_col:
         <div class="brand-dept">Concierge Department</div>
     </div>
     """, unsafe_allow_html=True)
-#```
+```
+
 
 
