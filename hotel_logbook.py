@@ -1,12 +1,3 @@
-# Hotel Logbook — Stats
-
-1. En **Supabase → SQL Editor**, ejecuta una vez `activar_completados_hoy.sql`. Registra la fecha real cuando una solicitud pasa a `Completed`. No borra registros ni asigna fechas a completados históricos.
-2. En GitHub, reemplaza `hotel_logbook.py` con el archivo `.py` adjunto; no copies las marcas del bloque de este panel. No cambies los Secrets ni `LogoWayne.png`.
-3. Abre **Stats** con la contraseña habitual. **Pending** cuenta `Open`, **In Progress** cuenta las solicitudes en curso y **Completed Today** cuenta las solicitudes que siguen completadas y se cerraron hoy, según la hora del hotel. Los filtros de **Today / Last 7 days / Last 30 days** cambian los gráficos y la actividad reciente, no los tres indicadores.
-
-Si aún no ejecutaste el SQL, el indicador de completados muestra `—`. La primera vez que cierres una solicitud después de instalar el SQL, quedará registrada su fecha real de cierre.
-
-#```python
 import hashlib
 import hmac
 import json
@@ -797,6 +788,7 @@ with main_col:
         <div class="brand-dept">Concierge Department</div>
     </div>
     """, unsafe_allow_html=True)
+
 
 
 
